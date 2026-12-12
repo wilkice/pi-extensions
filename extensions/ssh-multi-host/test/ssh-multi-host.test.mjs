@@ -147,23 +147,9 @@ test("saved inventory wins, is revalidated, and new session is cancelled", async
     assert.match(h.notices.at(-1)[0], /new Pi process/);
 });
 
-test("dangerous local and remote commands are confirmed separately", async (t) => {
-    const h = await harness(t, { flag: "app=application", approve: true });
-    const gate = h.handlers.get("tool_call");
-    assert.equal(await gate({ toolName: "bash", input: { command: "ps aux" } }, h.ctx), undefined);
-    await gate({ toolName: "bash", input: { command: "sudo systemctl restart app" } }, h.ctx);
-    await gate({ toolName: "remote_bash", input: { target: "app", command: "rm -rf /tmp/x" } }, h.ctx);
-    assert.equal(h.prompts.length, 2);
-    assert.match(h.prompts[0][0], /Target: local[\s\S]*privilege escalation[\s\S]*sudo systemctl restart app/);
-    assert.match(h.prompts[1][0], /Target: app[\s\S]*file deletion[\s\S]*rm -rf/);
-});
-
-test("rejection blocks only its call; same-target calls retain independent routes", async (t) => {
+test("same-target calls retain independent routes without a tool_call permission gate", async (t) => {
     const h = await harness(t, { flag: "app=application" });
-    const gate = h.handlers.get("tool_call");
-    assert.deepEqual(await gate({ toolName: "remote_bash", input: { target: "app", command: "kill 123" } }, h.ctx),
-        { block: true, reason: "Command rejected for app" });
-    assert.equal(await gate({ toolName: "remote_bash", input: { target: "app", command: "hostname" } }, h.ctx), undefined);
+    assert.equal(h.handlers.get("tool_call"), undefined);
     const tool = h.tools.get("remote_bash");
     const [a, b] = await Promise.all([
         tool.execute("1", { target: "app", command: "printf '%s' 'one'" }),

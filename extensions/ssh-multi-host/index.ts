@@ -100,22 +100,6 @@ function ssh(alias: string, command: string, options: {
     });
 }
 
-const dangerous: [string, RegExp][] = [
-    ["privilege escalation", /\b(?:sudo|su|doas)\b/i],
-    ["file deletion", /\b(?:rm|rmdir|unlink)\b/i],
-    ["shutdown or reboot", /\b(?:shutdown|reboot|poweroff|halt)\b/i],
-    ["service change", /\b(?:systemctl|service)\s+(?:stop|restart|disable|kill|mask)\b/i],
-    ["process termination", /\b(?:kill|killall|pkill|fuser\s+-k)\b/i],
-    ["permission or ownership change", /\b(?:chmod|chown|chgrp|setfacl)\b/i],
-    ["filesystem or block device", /\b(?:mkfs(?:\.\w+)?|fsck|fdisk|parted|mount|umount|dd)\b/i],
-    ["truncation or output redirection", /(?:^|[^<])>{1,2}|\btruncate\b/i],
-    ["in-place edit or tee", /\b(?:sed\s+-i\b|perl\s+-i\b|tee\b)\b/i],
-    ["destructive Git", /\bgit\s+(?:reset\s+--hard|clean\b|push\s+(?:--force|-f\b)|rebase\b|checkout\s+--|restore\b)/i],
-    ["Docker state change", /\bdocker\s+(?:rm|rmi|stop|restart|kill|prune|run|exec|compose\s+(?:down|stop|restart|up))\b/i],
-    ["kubectl state change", /\bkubectl\s+(?:delete|apply|patch|replace|scale|rollout\s+(?:restart|undo)|drain|cordon|exec)\b/i],
-    ["SQL mutation", /\b(?:INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+(?:TABLE|DATABASE|INDEX)|ALTER\s+TABLE|TRUNCATE\s+TABLE|CREATE\s+(?:TABLE|DATABASE|INDEX))\b/i],
-];
-
 export default function (pi: ExtensionAPI) {
     pi.registerFlag("ssh-hosts", { description: "OpenSSH aliases and purposes: app=application;db=database", type: "string" });
     let targets: Target[] = [];
@@ -241,16 +225,5 @@ export default function (pi: ExtensionAPI) {
         if (!ready) return;
         pi.setActiveTools(["read", "bash", "remote_read", "remote_bash"]);
         return { systemPrompt: `${event.systemPrompt}\n\n## Multi-host SSH diagnostic environment\nTargets:\n${targets.map(({ alias, purpose }) => `- ${alias}: ${purpose}`).join("\n")}\nRemote operations require exact target aliases. Remote reads require absolute paths. Do not assume files or processes are shared across servers. Preserve each result's target provenance. Local read and bash run on this machine. SSH cancellation is best-effort; remote processes may continue.\n` };
-    });
-    pi.on("tool_call", async (event, ctx) => {
-        if (!ready || (event.toolName !== "bash" && event.toolName !== "remote_bash")) return;
-        const command = (event.input as { command?: string }).command;
-        if (typeof command !== "string") return { block: true, reason: "Missing shell command" };
-        const matches = dangerous.filter(([, pattern]) => pattern.test(command)).map(([label]) => label);
-        if (!matches.length) return;
-        const target = event.toolName === "bash" ? "local" : (event.input as { target?: string }).target;
-        if (event.toolName === "remote_bash" && (!target || !targets.some((item) => item.alias === target))) return { block: true, reason: `Unknown SSH target: ${target}` };
-        const choice = await ctx.ui.select(`Dangerous diagnostic command\nTarget: ${target}\nRules: ${matches.join(", ")}\n\n${command}\n\nRun this command?`, ["No", "Yes"]);
-        if (choice !== "Yes") return { block: true, reason: `Command rejected for ${target}` };
     });
 }

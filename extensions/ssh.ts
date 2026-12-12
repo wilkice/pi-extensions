@@ -15,7 +15,7 @@
  * parsing the config in this extension.
  *
  * Requirements:
- *   - SSH key-based auth (no password prompts)
+ *   - SSH key-based auth (non-interactive; password prompts fail fast)
  *   - bash on remote
  */
 
@@ -76,21 +76,71 @@ function isClipboardImagePath(filePath: string): boolean {
     );
 }
 
-function sshExec(remote: string, command: string): Promise<Buffer> {
+// ssh prompts for passwords, key passphrases and unknown host keys on /dev/tty,
+// never on stdin. This extension has no way to answer those prompts, so make ssh
+// fail fast (BatchMode) and bound every connection instead of blocking forever.
+const SSH_OPTIONS = [
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=4",
+];
+const SSH_TIMEOUT_MS = 60_000;
+
+function spawnSsh(remote: string, command: string) {
+    return spawn("ssh", [...SSH_OPTIONS, "--", remote, command], {
+        stdio: ["ignore", "pipe", "pipe"],
+        // Run without a controlling terminal: even if an option re-enables an
+        // interactive prompt, ssh cannot open /dev/tty and fails immediately
+        // instead of hanging on an invisible prompt.
+        detached: process.platform !== "win32",
+    });
+}
+
+function sshHint(stderr: string): string {
+    if (/permission denied|password|passphrase/i.test(stderr)) {
+        return "\n(ssh.ts runs non-interactively: configure key-based auth, e.g. `ssh-copy-id <host>`, or use an ~/.ssh/config Host alias with IdentityFile)";
+    }
+    if (/host key verification failed|authenticity of host|remote host identification/i.test(stderr)) {
+        return "\n(ssh.ts runs non-interactively: trust the host key first by running `ssh <host>` in a terminal)";
+    }
+    return "";
+}
+
+function sshExec(remote: string, command: string, timeoutMs = SSH_TIMEOUT_MS): Promise<Buffer> {
     return new Promise((resolve, reject) => {
-        const child = spawn("ssh", [remote, command], { stdio: ["ignore", "pipe", "pipe"] });
+        const child = spawnSsh(remote, command);
         const chunks: Buffer[] = [];
         const errChunks: Buffer[] = [];
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const finish = (fn: () => void) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            fn();
+        };
+        timer = setTimeout(() => {
+            child.kill();
+            finish(() => reject(new Error(`SSH timed out after ${timeoutMs / 1000}s: ${remote}`)));
+        }, timeoutMs);
         child.stdout.on("data", (data) => chunks.push(data));
         child.stderr.on("data", (data) => errChunks.push(data));
-        child.on("error", reject);
-        child.on("close", (code) => {
-            if (code !== 0) {
-                reject(new Error(`SSH failed (${code}): ${Buffer.concat(errChunks).toString()}`));
-            } else {
-                resolve(Buffer.concat(chunks));
-            }
-        });
+        child.on("error", (e) => finish(() => reject(e)));
+        child.on("close", (code) =>
+            finish(() => {
+                if (code !== 0) {
+                    const stderr = Buffer.concat(errChunks).toString();
+                    reject(new Error(`SSH failed (${code}): ${stderr}${sshHint(stderr)}`));
+                } else {
+                    resolve(Buffer.concat(chunks));
+                }
+            }),
+        );
     });
 }
 
@@ -134,7 +184,7 @@ function createRemoteBashOps(remote: string, remoteCwd: string, localCwd: string
         exec: (command, cwd, { onData, signal, timeout }) =>
             new Promise((resolve, reject) => {
                 const cmd = `cd ${JSON.stringify(toRemote(cwd))} && ${command}`;
-                const child = spawn("ssh", [remote, cmd], { stdio: ["ignore", "pipe", "pipe"] });
+                const child = spawnSsh(remote, cmd);
                 let timedOut = false;
                 const timer = timeout
                     ? setTimeout(() => {
@@ -259,8 +309,16 @@ export default function (pi: ExtensionAPI) {
                 // OpenSSH resolves user@host and Host aliases from ~/.ssh/config.
                 // With no path given, evaluate pwd on the resolved remote.
                 const remote = arg;
-                const pwd = (await sshExec(remote, "pwd")).toString().trim();
-                resolvedSsh = { remote, remoteCwd: pwd };
+                try {
+                    const pwd = (await sshExec(remote, "pwd")).toString().trim();
+                    resolvedSsh = { remote, remoteCwd: pwd };
+                } catch (error) {
+                    // Never fall back to local execution silently: the agent would
+                    // then edit the wrong machine.
+                    const message = `SSH setup failed for ${remote}: ${(error as Error).message}`;
+                    ctx.ui.notify(message.replace(/\n/g, " "), "error");
+                    throw new Error(message);
+                }
             }
             ctx.ui.setStatus("ssh", ctx.ui.theme.fg("accent", `SSH: ${resolvedSsh.remote}:${resolvedSsh.remoteCwd}`));
             ctx.ui.notify(`SSH mode: ${resolvedSsh.remote}:${resolvedSsh.remoteCwd}`, "info");
